@@ -1,4 +1,4 @@
-"""CYRNEX port scanner: finds open TCP ports using asyncio.
+"""CYRNEX port scanner: finds open TCP ports and identifies their services.
 
 Only scan systems you own or have permission to test.
 """
@@ -7,6 +7,8 @@ import argparse
 import asyncio
 import socket
 import time
+
+from cyrnex.services import Service, detect
 
 
 def parse_ports(text: str) -> list[int]:
@@ -52,12 +54,17 @@ async def scan(ip: str, ports: list[int], timeout: float, workers: int) -> list[
     return [port for port in results if port is not None]
 
 
-def service_name(port: int) -> str:
-    """Look up the usual service for a port. This is a guess, not detection."""
-    try:
-        return socket.getservbyport(port, "tcp")
-    except OSError:
-        return "unknown"
+async def run(host: str, ip: str, ports: list[int], timeout: float,
+              workers: int) -> list[tuple[int, Service]]:
+    """Find the open ports, then identify the service on each one."""
+    open_ports = await scan(ip, ports, timeout, workers)
+    limit = asyncio.Semaphore(workers)
+
+    async def identify(port: int) -> tuple[int, Service]:
+        async with limit:
+            return port, await detect(host, ip, port, timeout)
+
+    return await asyncio.gather(*(identify(port) for port in open_ports))
 
 
 def main() -> None:
@@ -80,16 +87,18 @@ def main() -> None:
 
     print(f"\nCYRNEX | scanning {args.target} ({ip}), {len(args.ports)} ports\n")
     started = time.perf_counter()
-    open_ports = asyncio.run(scan(ip, args.ports, args.timeout, args.workers))
+    results = asyncio.run(run(args.target, ip, args.ports, args.timeout, args.workers))
     elapsed = time.perf_counter() - started
 
-    if open_ports:
-        print(f"{'PORT':<10}{'STATE':<10}SERVICE")
-        for port in open_ports:
-            print(f"{port:<10}{'open':<10}{service_name(port)}")
+    if results:
+        print(f"{'PORT':<8}{'SERVICE':<18}VERSION")
+        for port, service in results:
+            name = service.name if service.confirmed else f"{service.name}?"
+            print(f"{port:<8}{name:<18}{service.version or '-'}")
+        print("\n? = guessed from the port number, not confirmed")
     else:
         print("No open ports found.")
-    print(f"\n{len(open_ports)} open, finished in {elapsed:.2f}s")
+    print(f"\n{len(results)} open, finished in {elapsed:.2f}s")
 
 
 if __name__ == "__main__":
