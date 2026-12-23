@@ -1,4 +1,5 @@
-"""CYRNEX port scanner: finds open TCP ports and identifies their services.
+"""CYRNEX port scanner: finds open TCP ports and identifies their services,
+with an optional check for known vulnerabilities.
 
 Only scan systems you own or have permission to test.
 """
@@ -9,6 +10,10 @@ import socket
 import time
 
 from cyrnex.services import Service, detect
+from cyrnex.vulns import LookupFailed, Software, find_vulnerabilities, identify
+
+NVD_PAUSE = 6  # Seconds between lookups, to respect NVD's request limit
+CVES_SHOWN = 5
 
 
 def parse_ports(text: str) -> list[int]:
@@ -60,11 +65,54 @@ async def run(host: str, ip: str, ports: list[int], timeout: float,
     open_ports = await scan(ip, ports, timeout, workers)
     limit = asyncio.Semaphore(workers)
 
-    async def identify(port: int) -> tuple[int, Service]:
+    async def describe(port: int) -> tuple[int, Service]:
         async with limit:
             return port, await detect(host, ip, port, timeout)
 
-    return await asyncio.gather(*(identify(port) for port in open_ports))
+    return await asyncio.gather(*(describe(port) for port in open_ports))
+
+
+def print_services(results: list[tuple[int, Service]]) -> None:
+    """Print the table of open ports."""
+    if not results:
+        print("No open ports found.")
+        return
+    print(f"{'PORT':<8}{'SERVICE':<18}VERSION")
+    for port, service in results:
+        name = service.name if service.confirmed else f"{service.name}?"
+        print(f"{port:<8}{name:<18}{service.version or '-'}")
+    print("\n? = guessed from the port number, not confirmed")
+
+
+def print_vulnerabilities(results: list[tuple[int, Service]]) -> None:
+    """Look up known CVEs for every product version we recognised."""
+    products: dict[tuple[str, str, str], tuple[Software, list[int]]] = {}
+    for port, service in results:
+        for software in identify(service.version):
+            key = (software.names[0], software.version, software.update)
+            products.setdefault(key, (software, []))[1].append(port)
+
+    print("\nVULNERABILITIES")
+    if not products:
+        print("  No recognised software versions to check.")
+        return
+    for index, (software, ports) in enumerate(products.values()):
+        if index:
+            time.sleep(NVD_PAUSE)
+        product = software.names[0].split(":")[1]
+        where = ", ".join(str(port) for port in ports)
+        print(f"\n  {product} {software.version}{software.update} (port {where})")
+        try:
+            found = find_vulnerabilities(software)
+        except LookupFailed as error:
+            print(f"    {error}")
+            continue
+        for item in found[:CVES_SHOWN]:
+            print(f"    {item.score:<5}{item.severity:<10}{item.id}")
+        if len(found) > CVES_SHOWN:
+            print(f"    ...and {len(found) - CVES_SHOWN} more")
+        print(f"    {len(found)} possible CVEs")
+    print("\n  Matched by version only, so check each one.")
 
 
 def main() -> None:
@@ -76,6 +124,8 @@ def main() -> None:
                         help="seconds to wait per port (default: 1.0)")
     parser.add_argument("-w", "--workers", type=int, default=200,
                         help="maximum connections at once (default: 200)")
+    parser.add_argument("--vulns", action="store_true",
+                        help="also look up known CVEs for the versions found")
     args = parser.parse_args()
     if args.timeout <= 0 or args.workers < 1:
         parser.error("timeout must be above 0 and workers must be at least 1")
@@ -90,15 +140,10 @@ def main() -> None:
     results = asyncio.run(run(args.target, ip, args.ports, args.timeout, args.workers))
     elapsed = time.perf_counter() - started
 
-    if results:
-        print(f"{'PORT':<8}{'SERVICE':<18}VERSION")
-        for port, service in results:
-            name = service.name if service.confirmed else f"{service.name}?"
-            print(f"{port:<8}{name:<18}{service.version or '-'}")
-        print("\n? = guessed from the port number, not confirmed")
-    else:
-        print("No open ports found.")
+    print_services(results)
     print(f"\n{len(results)} open, finished in {elapsed:.2f}s")
+    if args.vulns:
+        print_vulnerabilities(results)
 
 
 if __name__ == "__main__":
